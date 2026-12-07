@@ -127,3 +127,107 @@ def test_fetch_major_revisions_batches(tmp_path, monkeypatch, n_modified, expect
     assert status
     assert calls == expected_calls
     assert len(modified_dict) == n_modified
+
+
+ENTRIES_IDX = """IDCODE, HEADER, ACCESSION DATE, COMPOUND, SOURCE, AUTHOR LIST, RESOLUTION, EXPERIMENT TYPE (IF NOT X-RAY)
+------------, ------, -----------, ---------, ------, -----------, ----------, -------------------------------
+100D\tDNA-RNA HYBRID\t12/05/94\tCOMPOUND\t\tBan, C.\t1.9\tX-RAY DIFFRACTION
+10IB\tHYDROLASE\t05/01/26\tCOMPOUND\t\tDoe, J.\t2.0\tX-RAY DIFFRACTION
+"""
+RESOLU_IDX = """ PROTEIN DATA BANK RESOLUTION INDEX
+
+IDCODE       RESOLUTION
+------  -    ----------
+100D\t;\t1.9
+10IB\t;\t2.0
+"""
+SEQRES = ">100d_A mol:na length:10  DNA\nCCGGCGCCGG\n>10ib_A mol:protein length:3  P\nMKV\n"
+ENTRIES_TYPE = "100d\tnuc\tdiffraction\n10ib\tprot\tdiffraction\n"
+
+
+def _write_index(path, file_type, content):
+    import gzip as gz
+    if file_type == 'seqres':
+        with gz.open(path, 'wt') as f:
+            f.write(content)
+    else:
+        path.write_text(content)
+    return path
+
+
+@pytest.mark.parametrize('file_type, content', [
+    ('entries', ENTRIES_IDX), ('resolution', RESOLU_IDX), ('seqres', SEQRES), ('entries_type', ENTRIES_TYPE),
+])
+def test_read_entry_ids(tmp_path, file_type, content):
+    from localpdb.PDBDownloader import read_entry_ids
+    fn = _write_index(tmp_path / f'{file_type}.txt', file_type, content)
+    assert read_entry_ids(fn, file_type) == {'100d', '10ib'}
+
+
+def _mock_status(added, obsolete):
+    def mock_get(url, timeout=None):
+        assert '//' not in url.split('://')[1]  # RCSB (S3) returns 404 for double slashes
+        if url.endswith('/added.pdb'):
+            return MockResponse(text=''.join(f'{i}\n' for i in added))
+        if url.endswith('/obsolete.pdb'):
+            return MockResponse(text=''.join(f'{i}\n' for i in obsolete))
+        return MockResponse(status_code=404)
+    return mock_get
+
+
+@pytest.mark.parametrize('file_type, content', [
+    ('entries', ENTRIES_IDX), ('resolution', RESOLU_IDX), ('seqres', SEQRES), ('entries_type', ENTRIES_TYPE),
+])
+@pytest.mark.parametrize('added, obsolete, expected', [
+    (['10ib'], ['9gz3'], True),  # file reflects the release
+    (['10ib', '10kd'], [], False),  # stale file: entry added in this release is missing
+    (['10ib'], ['100d'], False),  # stale file: entry obsoleted in this release is still listed
+])
+def test_index_file_verified_by_content_when_timestamp_differs(tmp_path, monkeypatch, file_type, content,
+                                                                added, obsolete, expected):
+    import os
+    import time
+    version = 20261127
+    (tmp_path / 'data' / str(version)).mkdir(parents=True)
+    fn = _write_index(tmp_path / 'data' / str(version) / f'pdb_{file_type}.txt', file_type, content)
+    upload_time = time.mktime((2026, 12, 1, 23, 2, 48, 0, 0, -1))  # RCSB: upload time, not the release date
+    os.utime(fn, (upload_time, upload_time))
+    monkeypatch.setattr(requests, 'get', _mock_status(added, obsolete))
+
+    pdbd = PDBDownloader(db_path=tmp_path, version=version, config=load_remote_source('rcsb'))
+    try:
+        assert pdbd._PDBDownloader__verify_index_file(str(fn), file_type) == expected
+    finally:
+        pdbd.remove_lock()
+
+
+def test_index_file_verified_by_timestamp_without_requests(tmp_path, monkeypatch):
+    import os
+    import time
+    version = 20261127
+    (tmp_path / 'data' / str(version)).mkdir(parents=True)
+    fn = _write_index(tmp_path / 'data' / str(version) / 'pdb_entries_type.txt', 'entries_type', ENTRIES_TYPE)
+    release_time = time.mktime((2026, 11, 27, 17, 5, 17, 0, 0, -1))  # PDBe / PDBj keep the release date
+    os.utime(fn, (release_time, release_time))
+
+    def fail(*args, **kwargs):
+        raise AssertionError('content check should not run when the timestamp matches')
+    monkeypatch.setattr(requests, 'get', fail)
+
+    pdbd = PDBDownloader(db_path=tmp_path, version=version, config=load_remote_source('pdbe'))
+    try:
+        assert pdbd._PDBDownloader__verify_index_file(str(fn), 'entries_type')
+    finally:
+        pdbd.remove_lock()
+
+
+@pytest.mark.parametrize('mirror', ['rcsb', 'pdbe', 'pdbj'])
+def test_download_urls_have_no_double_slashes(tmp_path, mirror):
+    pdbd = PDBDownloader(db_path=tmp_path, version=20261127, config=load_remote_source(mirror))
+    try:
+        gen = pdbd._PDBDownloader__gen__url
+        for url in [gen(t) for t in ['entries', 'entries_type', 'bundles', 'resolution', 'seqres']] + \
+                   [gen(t, version=20261127) for t in ['added', 'modified', 'obsolete']]:
+            assert '//' not in url.split('://')[1], url
+    finally:
+        pdbd.remove_lock()
