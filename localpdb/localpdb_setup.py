@@ -7,8 +7,8 @@ import shutil
 import socket
 import tarfile
 import json
-import ftplib
 import importlib
+import requests
 from tqdm import tqdm
 from pathlib import Path
 from localpdb import PDB, PDBVersioneer, PDBDownloader
@@ -65,15 +65,13 @@ def setup_versioneer(args):
         pdbv = PDBVersioneer(db_path=args.db_path, config=args.remote_source)
         remote_ver = pdbv.current_remote_version
         return pdbv, remote_ver
-    except (socket.timeout, ftplib.error_temp, socket.gaierror):
-        logger.error('Could not connect to the FTP server. Please check the URL details and connectivity:')
-        url = args.remote_source['url']
-        logger.error(f'ftp://{url}')
+    except (requests.exceptions.RequestException, socket.timeout, socket.gaierror):
+        logger.error('Could not connect to the PDB server. Please check the URL details and connectivity:')
+        logger.error(PDBVersioneer(db_path=args.db_path, config=args.remote_source).remote_status_url)
         sys.exit(1)
     except ValueError:
         logger.error('No valid PDB data found in the remote source. Please check the URL details and connectivity:')
-        url = args.remote_source['url']
-        logger.error(f'ftp://{url}')
+        logger.error(PDBVersioneer(db_path=args.db_path, config=args.remote_source).remote_status_url)
         sys.exit(1)
 
 

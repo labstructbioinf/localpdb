@@ -5,7 +5,6 @@ import sys
 import shutil
 import json
 import requests
-import numpy as np
 from pathlib import Path
 from tqdm import tqdm
 from .PDBVersioneer import PDBVersioneer
@@ -183,9 +182,8 @@ class PDBDownloader:
         with open(in_fn) as f:
             entries = {line.rstrip() for line in f}
         modified_dict = dict()
-        n_chunks = len(entries) % 100
         try:
-            for entry_chunk in np.array_split(list(entries), n_chunks):
+            for entry_chunk in chunks(sorted(entries), GRAPHQL_MAX_ENTRIES):
                 chunk_dict = query_major_revisions(entry_chunk, self.versions[0], self.versions[-1]) \
                 if merged else query_major_revisions(entry_chunk, self.version, self.version)
                 modified_dict.update(chunk_dict)
@@ -284,7 +282,7 @@ class PDBDownloader:
         with open(entries_fn) as f:
             entries = [line.split('\t')[0] for line in f.readlines()]
         version_info = {}
-        for batch in tqdm(np.array_split(entries, 100)):
+        for batch in tqdm(list(chunks(entries, GRAPHQL_MAX_ENTRIES))):
             version_info.update(query_versions(batch))
         with open(out_fn, 'w') as f:
             f.write(json.dumps(version_info, indent=4))
@@ -336,6 +334,32 @@ class PDBDownloader:
         self.remove_lock()
 
 
+# RCSB Data API rejects queries with more than 1000 'entry_ids' (the response then has no 'data')
+GRAPHQL_MAX_ENTRIES = 1000
+
+
+def chunks(items, size):
+    """
+    Splits the list into consecutive chunks of at most 'size' elements
+    """
+    items = list(items)
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def query_rcsb_entries(query):
+    """
+    Runs the GraphQL query against the RCSB Data API
+    @return: list of the returned entries
+    """
+    r = requests.post("https://data.rcsb.org/graphql", json={"query": query}, timeout=300)
+    r.raise_for_status()
+    response = r.json()
+    if response.get('data') is None or response['data'].get('entries') is None:
+        raise requests.exceptions.RequestException(f'RCSB GraphQL query failed: {response.get("errors")}')
+    return [entry for entry in response['data']['entries'] if entry is not None]
+
+
 def convert_iso_date(date):
     d = datetime.datetime.strptime(date,"%Y-%m-%dT%H:%M:%SZ")
     timestamp = d - datetime.timedelta(days=5)
@@ -345,22 +369,19 @@ def convert_iso_date(date):
 def query_versions(entries):
     query = """{entries(entry_ids: %s){rcsb_id, pdbx_audit_revision_history {major_revision, minor_revision}}}""" % json.dumps(
         list(entries))
-    r = requests.post("https://data.rcsb.org/graphql", json={"query": query}).json()
     data = {entry['rcsb_id'].lower(): '{}.{}'.format(entry['pdbx_audit_revision_history'][-1]['major_revision'],
                                                      entry['pdbx_audit_revision_history'][-1]['minor_revision'])
-            for entry in r['data']['entries']}
+            for entry in query_rcsb_entries(query)}
     return data
 
 
 def query_major_revisions(entries, min_version=None, max_version=None):
     query = """{entries(entry_ids: %s){rcsb_id, pdbx_audit_revision_history {major_revision, minor_revision, revision_date}}}""" % json.dumps(
         list(entries))
-    r = requests.post("https://data.rcsb.org/graphql", json={"query": query}).json()
-
     data = {entry['rcsb_id'].lower(): [(convert_iso_date(rev_data['revision_date']), rev_data['major_revision'],
                                         rev_data['minor_revision'])
                                        for i, rev_data in enumerate(entry['pdbx_audit_revision_history'])]
-            for entry in r['data']['entries']}
+            for entry in query_rcsb_entries(query)}
     data_filt = {key: [history[i][0] for i in range(1, len(history))
                        if max_version >= history[i][0] >= min_version
                        and history[i][1] != history[i - 1][1]] for key, history in data.items()}
