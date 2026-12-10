@@ -1,11 +1,11 @@
 import os
-import ftplib
+import re
 import logging
 import json
 import datetime
 import warnings
 from pathlib import Path
-from urllib.parse import urlparse
+import requests
 from localpdb.utils.os import create_directory, custom_warning
 logger = logging.getLogger(__name__)
 
@@ -127,15 +127,20 @@ class PDBVersioneer:
     @property
     def remote_pdb_versions(self):
         """
-        Checks for the remote PDB versions in the PDB ftp mirror
-        @return: sorted list of the remote PDB versions available in the PDB ftp mirror
+        Checks for the remote PDB versions listed in the 'data/status/' directory of the selected PDB mirror.
+        The listing is fetched over HTTP(S), as the PDB FTP servers have been retired.
+        @return: sorted list of the remote PDB versions available in the PDB mirror
         """
-        p = urlparse('ftp://' + self.config['ftp_url'])
-        ftp = ftplib.FTP(p.netloc, timeout=10)
-        ftp.login("anonymous", "")
-        raw_data = []
-        ftp.dir(f'{p.path}/data/status/', raw_data.append)
-        remote_pdb_versions = sorted([int(entry.split(' ')[-1]) for entry in raw_data if entry.split(' ')[-1].isnumeric()])
+        response = requests.get(self.remote_status_url, timeout=30)
+        response.raise_for_status()
+        remote_pdb_versions = sorted({int(version) for version in re.findall(r'href="(\d{8})/"', response.text)})
         if len(remote_pdb_versions) == 0:
             raise ValueError('No valid PDB versions found in the remote source!')
         return remote_pdb_versions
+
+    @property
+    def remote_status_url(self):
+        """
+        @return: URL of the 'data/status/' directory listing in the selected PDB mirror
+        """
+        return f'{self.config["download_proto"]}://{self.config["url"].rstrip("/")}/data/status/'

@@ -1,11 +1,12 @@
 import logging
 import os
+import re
+import gzip
 import datetime
 import sys
 import shutil
 import json
 import requests
-import numpy as np
 from pathlib import Path
 from tqdm import tqdm
 from .PDBVersioneer import PDBVersioneer
@@ -56,13 +57,13 @@ class PDBDownloader:
         @param file_type: file type
         @return: url to download the file
         """
-        root = self.config['url']
+        root = self.config['url'].rstrip('/')
         proto = self.config['download_proto']
         if file_type in ['entries', 'entries_type', 'bundles', 'resolution', 'seqres']:
-            ext = self.config['ftp_locs'][file_type]
+            ext = self.config['ftp_locs'][file_type].strip('/')
             url = f'{proto}://{root}/{ext}'
         elif file_type in ['added', 'modified', 'obsolete']:
-            ext = self.config['ftp_locs'][file_type]
+            ext = self.config['ftp_locs'][file_type].strip('/')
             if version is None:
                 raise ValueError('PDB version needs to be specified!')
             url = f'{proto}://{root}/{ext}/{version}/{file_type}.pdb'
@@ -81,11 +82,14 @@ class PDBDownloader:
             url = f'{proto}://{root}/views/all/coordinates/mmcif/{pdb_id[1:3]}/pdb_0000{pdb_id}/pdb_0000{pdb_id}_xyz_v{major}.cif.gz'
         return url
 
-    def __verify_timestamp(self, fn, version=None, lazy=False):
+    def __verify_timestamp(self, fn, version=None, lazy=False, allow_later=False, log_errors=True):
         """
         Verifies the timestamp of the downloaded file against the PDB version.
         @param fn: filename of the file
         @param version: PDB version
+        @param allow_later: also accept timestamps later than the version (files stored under a version-specific path,
+        which some mirrors re-upload after the release, e.g. 'data/status/<version>/added.pdb' on RCSB)
+        @param log_errors: log the errors if the verification fails
         @return: True if timestamp matches the version, else False
         """
         if lazy:
@@ -94,15 +98,76 @@ class PDBDownloader:
             version = self.version
         timestamp = datetime.datetime.fromtimestamp((os.path.getmtime(fn)))
         timestamp = f'{timestamp.year}{str(timestamp.month).zfill(2)}{str(timestamp.day).zfill(2)}'
-        out = timestamp == str(version)
+        out = timestamp == str(version) or (allow_later and int(timestamp) >= int(version))
         if out:
             logger.debug(f'Timestamp of the file: \'{fn}\' matches the PDB version: \'{version}\'')
         else:
             logger.debug(f'Timestamp of the downloaded file: \'{fn}\' does not match the PDB version: \'{version}\'')
-            logger.error(f'Downloaded file creation timestamp does not match the PDB version \'{version}\'')
-            logger.error('This is expected behavior when downloading data within few hours before the PDB weekly update'
-                         ' (Wednesday 00:00 UTC) or occasionally when using the \'pdbe\' mirror.')
-            logger.error('Please try using different mirror or postpone the installation / update for few hours.')
+            if log_errors:
+                self.__log_version_mismatch(version)
+        return out
+
+    @staticmethod
+    def __log_version_mismatch(version):
+        logger.error(f'Downloaded file does not match the PDB version \'{version}\'')
+        logger.error('This is expected behavior when downloading data within few hours before the PDB weekly update'
+                     ' (Wednesday 00:00 UTC).')
+        logger.error('Please try using different mirror or postpone the installation / update for few hours.')
+
+    def __release_changes(self, version):
+        """
+        Fetches the entries added and obsoleted in the given PDB version (from the 'data/status/<version>/' files).
+        @param version: PDB version
+        @return: tuple (added, obsolete) with sets of PDB ids
+        """
+        cache = self.__dict__.setdefault('_release_changes_cache', {})
+        if version not in cache:
+            changes = []
+            for file_type in ['added', 'obsolete']:
+                response = requests.get(self.__gen__url(file_type=file_type, version=version), timeout=60)
+                response.raise_for_status()
+                changes.append({line.strip().lower() for line in response.text.splitlines() if line.strip()})
+            cache[version] = tuple(changes)
+        return cache[version]
+
+    def __verify_release_content(self, fn, file_type, version=None):
+        """
+        Verifies that the downloaded index file reflects the given PDB version: every entry added in this version
+        is listed and none of the entries made obsolete in this version is. Unlike the timestamp check it does not
+        depend on how the mirror sets 'Last-Modified' (RCSB serves the files from object storage where it is the
+        upload time, not the release date).
+        @param fn: filename of the downloaded index file
+        @param file_type: file type ('entries', 'entries_type', 'resolution' or 'seqres')
+        @param version: PDB version
+        @return: True if the file content matches the version, else False
+        """
+        if version is None:
+            version = self.version
+        try:
+            added, obsolete = self.__release_changes(version)
+        except requests.exceptions.RequestException:
+            logger.debug(f'Could not fetch the list of changes in the PDB version \'{version}\'')
+            return False
+        ids = read_entry_ids(fn, file_type)
+        missing, still_listed = added - ids, obsolete & ids
+        out = len(missing) == 0 and len(still_listed) == 0
+        if out:
+            logger.debug(f'Content of the file: \'{fn}\' matches the PDB version: \'{version}\' '
+                         f'({len(added)} added, {len(obsolete)} obsolete entries checked)')
+        else:
+            logger.debug(f'Content of the file: \'{fn}\' does not match the PDB version: \'{version}\' '
+                         f'({len(missing)} added entries missing, {len(still_listed)} obsolete entries still listed)')
+        return out
+
+    def __verify_index_file(self, fn, file_type):
+        """
+        Verifies that the downloaded index file belongs to the current PDB version - by its timestamp or,
+        if the mirror does not preserve the release timestamps, by its content.
+        @return: True if verified, else False
+        """
+        out = self.__verify_timestamp(fn, log_errors=False) or self.__verify_release_content(fn, file_type)
+        if not out:
+            self.__log_version_mismatch(self.version)
         return out
 
     def download(self, file_type=''):
@@ -120,14 +185,15 @@ class PDBDownloader:
                 if file_type == 'bundles':
                     return True
                 else:
-                    return self.__verify_timestamp(dest)
+                    return self.__verify_index_file(dest, file_type)
             else:
                 return False
 
         elif file_type in ['added', 'modified', 'obsolete']:
             url = self.__gen__url(file_type=file_type, version=self.version)
             dest = f'{self.db_path}/data/{self.version}/{file_type}.txt'
-            results = [self.__verify_timestamp(dest, lazy = True if file_type=='obsolete' else False) if download_url(url, dest) else False]
+            results = [self.__verify_timestamp(dest, lazy=True if file_type == 'obsolete' else False, allow_later=True)
+                       if download_url(url, dest) else False]
 
             if file_type == 'modified':
                 modified_dict, status = self.fetch_major_revisions()
@@ -140,7 +206,7 @@ class PDBDownloader:
                         url = self.__gen__url(file_type=file_type, version=version)
                         if download_url(url, tmp_dest):
                             if file_type != 'obsolete':
-                                results.append(self.__verify_timestamp(tmp_dest, version=version))
+                                results.append(self.__verify_timestamp(tmp_dest, version=version, allow_later=True))
                             else:
                                 results.append(True)
                             with open(tmp_dest) as f_tmp:
@@ -183,9 +249,8 @@ class PDBDownloader:
         with open(in_fn) as f:
             entries = {line.rstrip() for line in f}
         modified_dict = dict()
-        n_chunks = len(entries) % 100
         try:
-            for entry_chunk in np.array_split(list(entries), n_chunks):
+            for entry_chunk in chunks(sorted(entries), GRAPHQL_MAX_ENTRIES):
                 chunk_dict = query_major_revisions(entry_chunk, self.versions[0], self.versions[-1]) \
                 if merged else query_major_revisions(entry_chunk, self.version, self.version)
                 modified_dict.update(chunk_dict)
@@ -284,7 +349,7 @@ class PDBDownloader:
         with open(entries_fn) as f:
             entries = [line.split('\t')[0] for line in f.readlines()]
         version_info = {}
-        for batch in tqdm(np.array_split(entries, 100)):
+        for batch in tqdm(list(chunks(entries, GRAPHQL_MAX_ENTRIES))):
             version_info.update(query_versions(batch))
         with open(out_fn, 'w') as f:
             f.write(json.dumps(version_info, indent=4))
@@ -336,6 +401,54 @@ class PDBDownloader:
         self.remove_lock()
 
 
+PDB_ID_PATTERN = re.compile(r'^([0-9][a-z0-9]{3}|pdb_[0-9a-z]{8})$')
+
+
+def read_entry_ids(fn, file_type):
+    """
+    Reads the set of PDB ids (lowercase) listed in the PDB index file
+    @param fn: filename of the index file
+    @param file_type: 'entries' (entries.idx), 'entries_type', 'resolution' (resolu.idx) or 'seqres' (gzipped FASTA)
+    @return: set of PDB ids
+    """
+    if file_type == 'seqres':
+        with gzip.open(fn, 'rt') as f:
+            return {line[1:].split('_')[0].lower() for line in f if line.startswith('>')}
+    ids = set()
+    with open(fn, errors='replace') as f:
+        for line in f:
+            pdb_id = line.split('\t')[0].strip().lower()
+            if PDB_ID_PATTERN.match(pdb_id):  # skips header lines
+                ids.add(pdb_id)
+    return ids
+
+
+# RCSB Data API rejects queries with more than 1000 'entry_ids' (the response then has no 'data')
+GRAPHQL_MAX_ENTRIES = 1000
+
+
+def chunks(items, size):
+    """
+    Splits the list into consecutive chunks of at most 'size' elements
+    """
+    items = list(items)
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def query_rcsb_entries(query):
+    """
+    Runs the GraphQL query against the RCSB Data API
+    @return: list of the returned entries
+    """
+    r = requests.post("https://data.rcsb.org/graphql", json={"query": query}, timeout=300)
+    r.raise_for_status()
+    response = r.json()
+    if response.get('data') is None or response['data'].get('entries') is None:
+        raise requests.exceptions.RequestException(f'RCSB GraphQL query failed: {response.get("errors")}')
+    return [entry for entry in response['data']['entries'] if entry is not None]
+
+
 def convert_iso_date(date):
     d = datetime.datetime.strptime(date,"%Y-%m-%dT%H:%M:%SZ")
     timestamp = d - datetime.timedelta(days=5)
@@ -345,22 +458,19 @@ def convert_iso_date(date):
 def query_versions(entries):
     query = """{entries(entry_ids: %s){rcsb_id, pdbx_audit_revision_history {major_revision, minor_revision}}}""" % json.dumps(
         list(entries))
-    r = requests.post("https://data.rcsb.org/graphql", json={"query": query}).json()
     data = {entry['rcsb_id'].lower(): '{}.{}'.format(entry['pdbx_audit_revision_history'][-1]['major_revision'],
                                                      entry['pdbx_audit_revision_history'][-1]['minor_revision'])
-            for entry in r['data']['entries']}
+            for entry in query_rcsb_entries(query)}
     return data
 
 
 def query_major_revisions(entries, min_version=None, max_version=None):
     query = """{entries(entry_ids: %s){rcsb_id, pdbx_audit_revision_history {major_revision, minor_revision, revision_date}}}""" % json.dumps(
         list(entries))
-    r = requests.post("https://data.rcsb.org/graphql", json={"query": query}).json()
-
     data = {entry['rcsb_id'].lower(): [(convert_iso_date(rev_data['revision_date']), rev_data['major_revision'],
                                         rev_data['minor_revision'])
                                        for i, rev_data in enumerate(entry['pdbx_audit_revision_history'])]
-            for entry in r['data']['entries']}
+            for entry in query_rcsb_entries(query)}
     data_filt = {key: [history[i][0] for i in range(1, len(history))
                        if max_version >= history[i][0] >= min_version
                        and history[i][1] != history[i - 1][1]] for key, history in data.items()}
